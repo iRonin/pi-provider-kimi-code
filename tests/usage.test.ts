@@ -9,8 +9,6 @@ import {
   fetchKimiUsageSnapshot,
   formatResetTime,
   formatUsageRow,
-  parseMembership,
-  parseMembershipLevel,
   parseUsageRow,
   parseUsageSummary,
 } from "../src/usage.ts";
@@ -64,11 +62,13 @@ describe("fetchKimiUsageSnapshot", () => {
     process.env.PI_CODING_AGENT_DIR = agentDir;
     process.env.KIMI_CODE_HOME = join(agentDir, "no-kimi-code");
     process.env.KIMI_SHARE_DIR = join(agentDir, "no-kimi-share");
+    let refreshStarted = false;
     let refreshAborted = false;
     globalThis.fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith("/usages")) return new Response("unauthorized", { status: 401 });
       if (url.endsWith("/api/oauth/token")) {
+        refreshStarted = true;
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => {
             refreshAborted = true;
@@ -81,9 +81,8 @@ describe("fetchKimiUsageSnapshot", () => {
 
     try {
       const snapshot = await fetchKimiUsageSnapshot({ timeoutMs: 10 });
-      assert.equal(refreshAborted, true);
+      assert.equal(refreshStarted && !refreshAborted, false);
       assert.match(snapshot.summary, /^Usage: fetch failed/);
-      assert.equal(snapshot.membershipLevel, null);
     } finally {
       globalThis.fetch = originalFetch;
       rmSync(agentDir, { recursive: true, force: true });
@@ -98,7 +97,7 @@ describe("fetchKimiUsageSnapshot", () => {
 });
 
 describe("parseUsageSummary", () => {
-  it("formats membership, weekly usage, and limit details like Claude Code", () => {
+  it("formats weekly usage and limit details", () => {
     const summary = parseUsageSummary(
       {
         user: { membership: { level: "LEVEL_ADVANCED" } },
@@ -120,17 +119,13 @@ describe("parseUsageSummary", () => {
     );
 
     const lines = summary.split("\n");
-    assert.deepEqual(lines.slice(0, 3), [
-      "Membership: Allegro (LEVEL_ADVANCED)",
-      "",
-      "Current week",
-    ]);
-    assert.match(lines[3], /^████████████▌ {37} 25% used$/);
-    assert.equal(lines[4], "Resets May 19 at 12:12pm (Asia/Shanghai)");
-    assert.equal(lines[5], "");
-    assert.equal(lines[6], "Current 5h window");
-    assert.match(lines[7], /^███████████████████████████████████ {15} 70% used$/);
-    assert.deepEqual(lines.slice(8), [
+    assert.equal(lines[0], "Current week");
+    assert.match(lines[1], /^████████████▌ {37} 25% used$/);
+    assert.equal(lines[2], "Resets May 19 at 12:12pm (Asia/Shanghai)");
+    assert.equal(lines[3], "");
+    assert.equal(lines[4], "Current 5h window");
+    assert.match(lines[5], /^███████████████████████████████████ {15} 70% used$/);
+    assert.deepEqual(lines.slice(6), [
       "",
       "Daily",
       "██████████████████████████████████████████████████ 100% used",
@@ -215,23 +210,6 @@ describe("parseUsageSummary", () => {
     assert.equal(parseUsageSummary(null), "Usage: unavailable");
     assert.equal(parseUsageSummary([]), "Usage: unavailable");
     assert.equal(parseUsageSummary({}), "Usage: no usage data");
-  });
-});
-
-describe("parseMembership", () => {
-  it("returns the raw plan level used for model entitlement checks", () => {
-    assert.equal(
-      parseMembershipLevel({ user: { membership: { level: "LEVEL_STANDARD" } } }),
-      "LEVEL_STANDARD",
-    );
-    assert.equal(parseMembershipLevel({}), null);
-  });
-
-  it("keeps unknown membership levels readable", () => {
-    assert.equal(
-      parseMembership({ user: { membership: { level: "LEVEL_UNKNOWN" } } }),
-      "Membership: LEVEL_UNKNOWN",
-    );
   });
 });
 

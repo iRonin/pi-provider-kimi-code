@@ -2,12 +2,14 @@
 // reuse, the login / refresh handlers wired into pi's OAuth interface, and
 // the stream-level auth refresh used by the streaming handler.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { dirname, join } from "node:path";
 
+import { lock as acquireFileLock } from "proper-lockfile";
+
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import * as piAgent from "@earendil-works/pi-coding-agent";
 
 // Structural mirrors of pi's stored credential shapes. The exported names
 // moved between pi versions (pi-coding-agent <=0.79 vs pi-ai >=0.80.8), so
@@ -22,35 +24,135 @@ export interface StoredOAuthCredential {
   [key: string]: unknown;
 }
 
-// Pi owns OAuth persistence. Emergency 401 recovery is cached only in this
-// process until ModelRuntime performs its next normal refresh callback.
-let transientCredential:
-  | { agentDir: string; baseAccess: string; value: StoredOAuthCredential }
-  | undefined;
+// pi renamed its auth storage surface in 0.80.8: the exported AuthStorage
+// class (sync get/set under a file lock) was replaced by readStoredCredential
+// for one-off reads, with no exported write path. Detect whichever the host
+// pi provides so the extension keeps loading on both sides of the rename.
+const piAgentRuntime = piAgent as unknown as {
+  getAgentDir(): string;
+  readStoredCredential?(providerId: string): StoredCredential | undefined;
+  AuthStorage?: {
+    create(): {
+      get(provider: string): StoredCredential | undefined;
+      set(provider: string, credential: StoredCredential): void;
+    };
+  };
+};
 
 export function readStoredOAuthCredential(providerId: string): StoredOAuthCredential | null {
-  // Extension transpilers can host a compatible Pi runtime whose top-level
-  // export surface differs from the package resolved during type-checking.
-  // Keep this one-off read local and read-only; Pi's registered OAuth
-  // callbacks remain the sole owner of auth.json persistence.
-  let credential: StoredCredential | undefined;
-  try {
-    const stored = JSON.parse(readFileSync(join(getAgentDir(), "auth.json"), "utf8")) as Record<
-      string,
-      StoredCredential
-    >;
-    credential = stored[providerId];
-  } catch {
-    return null;
+  const credential = piAgentRuntime.readStoredCredential
+    ? piAgentRuntime.readStoredCredential(providerId)
+    : piAgentRuntime.AuthStorage?.create().get(providerId);
+  return credential?.type === "oauth" ? (credential as StoredOAuthCredential) : null;
+}
+
+// Mutual exclusion with pi's own credential writes: use the same library
+// (proper-lockfile) on the same file pi's FileAuthStorageBackend locks, with
+// the same options. The shared implementation keeps the lock mtime fresh
+// while held, recovers stale locks from crashed processes, and retries for
+// ~40s so a live holder running a slow network refresh inside the lock is
+// waited out.
+async function acquireSharedFileLock(
+  path: string,
+  signal: AbortSignal | undefined,
+  options: { maxRetries: number; stale: number; minTimeout: number; maxTimeout: number },
+): Promise<() => Promise<void>> {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      return await acquireFileLock(path, {
+        realpath: false,
+        stale: options.stale,
+        // Retry via the outer abortable sleep below. proper-lockfile's own
+        // retry loop is not signal-aware and would otherwise ignore an abort
+        // for the full configured retry window.
+        retries: 0,
+      });
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? String((error as { code?: unknown }).code)
+          : undefined;
+      if (code !== "ELOCKED" || attempt >= options.maxRetries) throw error;
+      const baseDelay = Math.min(options.minTimeout * 2 ** attempt, options.maxTimeout);
+      await sleep(baseDelay * (1 + Math.random()), signal);
+    }
   }
-  if (credential?.type !== "oauth") return null;
-  const oauth = credential as StoredOAuthCredential;
-  if (
-    transientCredential?.agentDir === getAgentDir() &&
-    transientCredential.baseAccess === oauth.access
-  )
-    return transientCredential.value;
-  return oauth;
+}
+
+async function acquireAuthFileLock(
+  authPath: string,
+  signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+  return acquireSharedFileLock(authPath, signal, {
+    maxRetries: 10,
+    stale: 30_000,
+    minTimeout: 100,
+    maxTimeout: 10_000,
+  });
+}
+
+async function acquireKimiCodeRefreshLock(signal?: AbortSignal): Promise<() => Promise<void>> {
+  if (process.platform === "win32" || process.env.KIMI_DISABLE_OAUTH_LOCK === "1") {
+    return async () => {};
+  }
+  const target = join(
+    process.env.KIMI_CODE_HOME || join(os.homedir(), ".kimi-code"),
+    "oauth",
+    "kimi-code",
+  );
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  writeFileSync(target, "", { encoding: "utf-8", flag: "a" });
+  return acquireSharedFileLock(target, signal, {
+    maxRetries: 120,
+    stale: 5_000,
+    minTimeout: 500,
+    maxTimeout: 1_000,
+  });
+}
+
+interface LockedOAuthCredential {
+  credential: StoredOAuthCredential | null;
+  store(credential: StoredOAuthCredential): void;
+  release(): Promise<void>;
+}
+
+async function lockStoredOAuthCredential(
+  providerId: string,
+  signal?: AbortSignal,
+): Promise<LockedOAuthCredential> {
+  // Hold the same lock Pi uses across the complete read-refresh-write
+  // transaction. Kimi rotates refresh tokens, so locking only the write lets
+  // concurrent Pi processes exchange the same token twice.
+  const authPath = join(piAgentRuntime.getAgentDir(), "auth.json");
+  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
+  if (!existsSync(authPath)) {
+    writeFileSync(authPath, "{}", { encoding: "utf-8", mode: 0o600 });
+    chmodSync(authPath, 0o600);
+  }
+  const release = await acquireAuthFileLock(authPath, signal);
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(authPath, "utf-8")) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Missing or unreadable auth.json — treat it as an empty store.
+  }
+  const stored = data[providerId] as StoredCredential | undefined;
+  return {
+    credential: stored?.type === "oauth" ? (stored as unknown as StoredOAuthCredential) : null,
+    store(credential) {
+      data[providerId] = credential;
+      writeFileSync(authPath, JSON.stringify(data, null, 2), {
+        encoding: "utf-8",
+        mode: 0o600,
+      });
+      chmodSync(authPath, 0o600);
+    },
+    release,
+  };
 }
 
 import { CLIENT_ID, PROVIDER_ID, RETRYABLE_REFRESH_STATUSES, getOAuthHost } from "./constants.ts";
@@ -301,14 +403,10 @@ function readKimiCliCredentials(): KimiCliCredentialsFile | null {
   return null;
 }
 
-function kimiCodeCredentialExists(): boolean {
-  return existsSync(getKimiCodeCredentialPath());
-}
-
 function writeKimiCodeCredentials(access: string, refresh: string, expiresMs: number): void {
   const path = getKimiCodeCredentialPath();
   const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const data: KimiCliCredentialsFile = {
     access_token: access,
     refresh_token: refresh,
@@ -317,7 +415,24 @@ function writeKimiCodeCredentials(access: string, refresh: string, expiresMs: nu
     token_type: "Bearer",
     expires_in: Math.max(0, Math.floor((expiresMs - Date.now()) / 1000)),
   };
-  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
+  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+interface LockedKimiCodeCredentials {
+  credential: KimiCliCredentialsFile | null;
+  store(access: string, refresh: string, expiresMs: number): void;
+  release(): Promise<void>;
+}
+
+async function lockKimiCodeCredentials(signal?: AbortSignal): Promise<LockedKimiCodeCredentials> {
+  const release = await acquireKimiCodeRefreshLock(signal);
+  const credential = readKimiCliCredentials();
+  return {
+    credential,
+    store: writeKimiCodeCredentials,
+    release,
+  };
 }
 
 async function tryReuseKimiCliCredentials(
@@ -438,26 +553,83 @@ export async function loginKimiCode(callbacks: OAuthLoginCallbacks): Promise<Kim
 export async function refreshKimiCodeToken(
   credentials: OAuthCredentials,
 ): Promise<KimiOAuthCredentials> {
-  const kimiCred = kimiCodeCredentialExists() ? readKimiCliCredentials() : null;
-  let token: Awaited<ReturnType<typeof refreshAccessToken>>;
+  const kimiLocked = await lockKimiCodeCredentials();
   try {
-    token = await refreshAccessToken(credentials.refresh);
-  } catch (error) {
-    if (kimiCred?.refresh_token && kimiCred.refresh_token !== credentials.refresh) {
-      token = await refreshAccessToken(kimiCred.refresh_token);
-    } else {
+    const initialKimiCred = kimiLocked.credential;
+    const initialKimiExpiresMs = (initialKimiCred?.expires_at ?? 0) * 1000;
+    const peerHasNewerValidAccess =
+      initialKimiCred?.access_token !== undefined &&
+      initialKimiCred.access_token !== credentials.access &&
+      Date.now() < initialKimiExpiresMs;
+    const activeRefreshToken = peerHasNewerValidAccess
+      ? initialKimiCred.refresh_token!
+      : credentials.refresh;
+    const activeAccessToken = peerHasNewerValidAccess
+      ? initialKimiCred.access_token!
+      : credentials.access;
+    if (peerHasNewerValidAccess && initialKimiCred.refresh_token !== credentials.refresh) {
+      const extras = await discoverKimiModelMetadata(activeAccessToken);
+      return {
+        access: activeAccessToken,
+        refresh: activeRefreshToken,
+        expires: initialKimiExpiresMs,
+        ...extras,
+      };
+    }
+    let token: Awaited<ReturnType<typeof refreshAccessToken>>;
+    try {
+      token = await refreshAccessToken(activeRefreshToken);
+    } catch (error) {
+      // Lock-disabled platforms (Windows / KIMI_DISABLE_OAUTH_LOCK=1) use
+      // storage re-read as the only coordinator. A peer may have rotated the
+      // shared sidecar while this process was exchanging the old refresh
+      // token; recover from that newer valid credential instead of surfacing
+      // the stale-token invalid_grant as a login failure.
+      await sleep(100);
+      const peerCredential = readKimiCliCredentials();
+      const peerAccess = peerCredential?.access_token;
+      const peerRefresh = peerCredential?.refresh_token;
+      const peerExpiresMs = (peerCredential?.expires_at ?? 0) * 1000;
+      if (
+        peerAccess !== undefined &&
+        peerRefresh !== undefined &&
+        peerAccess !== credentials.access &&
+        Date.now() < peerExpiresMs
+      ) {
+        const extras = await discoverKimiModelMetadata(peerAccess);
+        return {
+          access: peerAccess,
+          refresh: peerRefresh,
+          expires: peerExpiresMs,
+          ...extras,
+        };
+      }
       throw error;
     }
+    const expiresMs = Date.now() + token.expires_in * 1000;
+    const kimiCredentialAfterRefresh = readKimiCliCredentials();
+    const peerAccess = kimiCredentialAfterRefresh?.access_token;
+    const peerRefresh = kimiCredentialAfterRefresh?.refresh_token;
+    const peerExpiresMs = (kimiCredentialAfterRefresh?.expires_at ?? 0) * 1000;
+    const accessToken =
+      peerAccess !== undefined && peerAccess !== activeAccessToken && Date.now() < peerExpiresMs
+        ? peerAccess
+        : token.access_token;
+    const refreshToken = accessToken === peerAccess ? peerRefresh! : token.refresh_token;
+    const effectiveExpiresMs = accessToken === peerAccess ? peerExpiresMs : expiresMs;
+    if (accessToken !== peerAccess) {
+      kimiLocked.store(accessToken, refreshToken, effectiveExpiresMs);
+    }
+    const extras = await discoverKimiModelMetadata(accessToken);
+    return {
+      access: accessToken,
+      refresh: refreshToken,
+      expires: effectiveExpiresMs,
+      ...extras,
+    };
+  } finally {
+    await kimiLocked.release().catch(() => {});
   }
-  const expiresMs = Date.now() + token.expires_in * 1000;
-  writeKimiCodeCredentials(token.access_token, token.refresh_token, expiresMs);
-  const extras = await discoverKimiModelMetadata(token.access_token);
-  return {
-    access: token.access_token,
-    refresh: token.refresh_token,
-    expires: expiresMs,
-    ...extras,
-  };
 }
 
 // =============================================================================
@@ -494,21 +666,23 @@ export async function refreshKimiAuthToken(
   currentKey: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<string | null> {
+  let locked: LockedOAuthCredential | undefined;
+  let kimiLocked: LockedKimiCodeCredentials | undefined;
   try {
-    const kimiCred = readKimiCliCredentials();
-    const piOAuth = readStoredOAuthCredential(PROVIDER_ID);
+    locked = await lockStoredOAuthCredential(PROVIDER_ID, options.signal);
+    const piOAuth = locked.credential;
 
     if (piOAuth) {
       if (piOAuth.access !== currentKey && Date.now() < piOAuth.expires) {
-        console.error("[kimi-coding] auth refresh: reusing newer on-disk token");
         return piOAuth.access;
       }
 
-      console.error("[kimi-coding] auth refresh: requesting new access token");
       let refreshed: Awaited<ReturnType<typeof refreshAccessToken>>;
+      kimiLocked = await lockKimiCodeCredentials(options.signal);
       try {
         refreshed = await refreshAccessToken(piOAuth.refresh, { signal: options.signal });
       } catch (error) {
+        const kimiCred = readKimiCliCredentials();
         if (!kimiCred?.refresh_token || kimiCred.refresh_token === piOAuth.refresh) throw error;
         const kimiExpiresMs = (kimiCred.expires_at ?? 0) * 1000;
         if (kimiCred.access_token !== currentKey && Date.now() < kimiExpiresMs) {
@@ -519,19 +693,30 @@ export async function refreshKimiAuthToken(
             refresh: kimiCred.refresh_token,
             expires: kimiExpiresMs,
           };
-          transientCredential = {
-            agentDir: getAgentDir(),
-            baseAccess: piOAuth.access,
-            value: recovered,
-          };
-          console.error("[kimi-coding] auth refresh: recovered newer kimi-code token");
+          locked.store(recovered);
           return recovered.access;
         }
-        console.error("[kimi-coding] auth refresh: pi token rejected, trying kimi-code token");
         refreshed = await refreshAccessToken(kimiCred.refresh_token, { signal: options.signal });
       }
 
       const newExpiresMs = Date.now() + refreshed.expires_in * 1000;
+      const kimiCredentialAfterRefresh = readKimiCliCredentials();
+      const peerAccess = kimiCredentialAfterRefresh?.access_token;
+      const peerExpiresMs = (kimiCredentialAfterRefresh?.expires_at ?? 0) * 1000;
+      const peerIsNewerValid =
+        peerAccess !== undefined && peerAccess !== currentKey && Date.now() < peerExpiresMs;
+      if (peerIsNewerValid) {
+        const peerCred: StoredOAuthCredential = {
+          ...piOAuth,
+          type: "oauth",
+          access: peerAccess,
+          refresh: kimiCredentialAfterRefresh!.refresh_token!,
+          expires: peerExpiresMs,
+        };
+        locked.store(peerCred);
+        return peerCred.access;
+      }
+      kimiLocked.store(refreshed.access_token, refreshed.refresh_token, newExpiresMs);
       const newCred: StoredOAuthCredential = {
         ...piOAuth,
         type: "oauth",
@@ -539,32 +724,32 @@ export async function refreshKimiAuthToken(
         refresh: refreshed.refresh_token,
         expires: newExpiresMs,
       };
-      transientCredential = { agentDir: getAgentDir(), baseAccess: piOAuth.access, value: newCred };
-      writeKimiCodeCredentials(refreshed.access_token, refreshed.refresh_token, newExpiresMs);
-      console.error("[kimi-coding] auth refresh: refreshed token cached in memory");
+      locked.store(newCred);
       return newCred.access;
     }
 
+    kimiLocked = await lockKimiCodeCredentials(options.signal);
+    const kimiCred = kimiLocked.credential;
     if (!kimiCred) {
-      console.error(
-        `[kimi-coding] auth refresh skipped: no OAuth credentials for ${PROVIDER_ID} on disk`,
-      );
       return null;
     }
 
     const kimiExpiresMs = (kimiCred.expires_at ?? 0) * 1000;
     if (kimiCred.access_token !== currentKey && Date.now() < kimiExpiresMs) {
-      console.error("[kimi-coding] auth refresh: reusing newer kimi-code token");
       return kimiCred.access_token!;
     }
 
-    console.error("[kimi-coding] auth refresh: requesting new access token via kimi-code");
     const refreshed = await refreshAccessToken(kimiCred.refresh_token!, {
       signal: options.signal,
     });
     const newExpiresMs = Date.now() + refreshed.expires_in * 1000;
-    writeKimiCodeCredentials(refreshed.access_token, refreshed.refresh_token, newExpiresMs);
-    console.error("[kimi-coding] auth refresh: new token persisted to kimi-code");
+    const kimiCredentialAfterRefresh = readKimiCliCredentials();
+    const peerAccess = kimiCredentialAfterRefresh?.access_token;
+    const peerExpiresMs = (kimiCredentialAfterRefresh?.expires_at ?? 0) * 1000;
+    if (peerAccess !== undefined && peerAccess !== currentKey && Date.now() < peerExpiresMs) {
+      return peerAccess;
+    }
+    kimiLocked.store(refreshed.access_token, refreshed.refresh_token, newExpiresMs);
     return refreshed.access_token;
   } catch (err) {
     if (options.signal?.aborted) return null;
@@ -574,5 +759,12 @@ export async function refreshKimiAuthToken(
       console.error("[kimi-coding] auth refresh failed:", err);
     }
     return null;
+  } finally {
+    if (kimiLocked) {
+      await kimiLocked.release().catch(() => {});
+    }
+    if (locked) {
+      await locked.release().catch(() => {});
+    }
   }
 }

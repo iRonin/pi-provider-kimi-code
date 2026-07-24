@@ -55,86 +55,33 @@ function mergeInputModalities(
   return (["text", "image", "video"] as const).filter((modality) => next.has(modality));
 }
 
-// Pricing per million tokens in USD (CNY converted at ~7.25).
-// Source: https://platform.kimi.com/docs/pricing/chat-k27-code
-const COST_STANDARD = { input: 0.897, output: 3.724, cacheRead: 0.179, cacheWrite: 0.897 };
-const COST_HIGH_SPEED = { input: 1.793, output: 7.448, cacheRead: 0.359, cacheWrite: 1.793 };
+// Pricing per million tokens in USD.
+// Sources: https://www.kimi.com/resources/kimi-k2-7-code-pricing
+//          https://www.kimi.com/resources/kimi-k3-pricing
+const COST_STANDARD = { input: 0.95, output: 4, cacheRead: 0.19, cacheWrite: 0.95 };
+const COST_HIGH_SPEED = { input: 1.9, output: 8, cacheRead: 0.38, cacheWrite: 1.9 };
+const COST_K3 = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 };
 
 export const KIMI_CODING_MODEL_ID = "kimi-for-coding";
 export const KIMI_CODING_HIGHSPEED_MODEL_ID = "kimi-for-coding-highspeed";
 export const KIMI_K3_MODEL_ID = "k3";
 export const KIMI_MODEL_CATALOG_VERSION = 1;
 
-const KIMI_K3_MODERATO_CONTEXT_WINDOW = 262144;
-const KIMI_MEMBERSHIP_RANK: Readonly<Record<string, number>> = {
-  LEVEL_FREE: 0,
-  LEVEL_BASIC: 1,
-  LEVEL_STANDARD: 2,
-  LEVEL_INTERMEDIATE: 3,
-  LEVEL_ADVANCED: 4,
-  LEVEL_PREMIUM: 5,
-};
-const KIMI_MODERATO_RANK = KIMI_MEMBERSHIP_RANK.LEVEL_STANDARD;
-const KIMI_ALLEGRETTO_RANK = KIMI_MEMBERSHIP_RANK.LEVEL_INTERMEDIATE;
-
-// Tempo names shown on kimi.com, accepted as friendlier override values.
-const KIMI_MEMBERSHIP_LEVEL_ALIASES: Readonly<Record<string, string>> = {
-  free: "LEVEL_FREE",
-  adagio: "LEVEL_BASIC",
-  moderato: "LEVEL_STANDARD",
-  allegretto: "LEVEL_INTERMEDIATE",
-  allegro: "LEVEL_ADVANCED",
-  vivace: "LEVEL_PREMIUM",
-};
-
-// Escape hatch for accounts where `/usages` misreports `membership.level`
-// while `/v1/models` and request enforcement reflect the real plan. The
-// override replaces the reported level everywhere it is consumed: model
-// availability, the K3 context clamp, and the usage display.
-export function getKimiMembershipLevelOverride(
-  env: NodeJS.ProcessEnv = process.env,
-): string | null {
-  const raw = env.KIMI_MEMBERSHIP_LEVEL?.trim();
-  if (!raw) return null;
-  const upper = raw.toUpperCase();
-  if (KIMI_MEMBERSHIP_RANK[upper] !== undefined) return upper;
-  return KIMI_MEMBERSHIP_LEVEL_ALIASES[raw.toLowerCase()] ?? null;
-}
-
-export function isKimiModelAvailableForMembership(
+function resolveModelCost(
   modelId: string,
-  membershipLevel: string | null | undefined,
-): boolean | undefined {
-  if (!membershipLevel) return undefined;
-  const rank = KIMI_MEMBERSHIP_RANK[membershipLevel];
-  if (rank === undefined) return undefined;
-  if (modelId === KIMI_K3_MODEL_ID) return rank >= KIMI_MODERATO_RANK;
-  if (modelId === KIMI_CODING_HIGHSPEED_MODEL_ID) return rank >= KIMI_ALLEGRETTO_RANK;
-  return true;
-}
-
-export function applyKimiMembershipLimitsToModel(
-  model: Model<Api>,
-  membershipLevel: string | null | undefined,
-): Model<Api> {
-  const rank = membershipLevel ? KIMI_MEMBERSHIP_RANK[membershipLevel] : undefined;
-  if (model.id !== KIMI_K3_MODEL_ID || rank === undefined || rank >= KIMI_ALLEGRETTO_RANK) {
-    return model;
-  }
-  return {
-    ...model,
-    contextWindow: Math.min(model.contextWindow, KIMI_K3_MODERATO_CONTEXT_WINDOW),
-  };
-}
-
-function resolveModelCost(modelDisplay: string | undefined): {
+  modelDisplay?: string,
+): {
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
 } {
-  if (modelDisplay && /high\s*speed/i.test(modelDisplay)) return COST_HIGH_SPEED;
-  return COST_STANDARD;
+  if (modelId === KIMI_K3_MODEL_ID) return COST_K3;
+  if (modelId === KIMI_CODING_MODEL_ID) return COST_STANDARD;
+  if (modelId === KIMI_CODING_HIGHSPEED_MODEL_ID || /high\s*speed/i.test(modelDisplay ?? "")) {
+    return COST_HIGH_SPEED;
+  }
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
 export function buildKimiModelFromConfig(
@@ -147,13 +94,15 @@ export function buildKimiModelFromConfig(
       ? "Kimi K3"
       : isHighSpeed
         ? "Kimi for Coding High Speed"
-        : "Kimi for Coding";
+        : modelId === KIMI_CODING_MODEL_ID
+          ? "Kimi for Coding"
+          : modelId;
   return {
     id: modelId,
     name,
     reasoning: config.reasoning,
     input: [...config.input] as unknown as ("text" | "image" | "video")[],
-    cost: { ...(isHighSpeed ? COST_HIGH_SPEED : COST_STANDARD) },
+    cost: { ...resolveModelCost(modelId) },
     contextWindow: config.contextWindow,
     maxTokens: config.maxTokens,
   } as Model<Api>;
@@ -255,17 +204,29 @@ function getModelsUrl(protocol?: KimiWireProtocol): string {
   return buildModelsUrl(getBaseUrl(protocol));
 }
 
+export function isOfficialKimiModelsUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === "https://api.kimi.com" && parsed.pathname === "/coding/v1/models";
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverKimiModelMetadata(
   accessToken: string,
   protocol?: KimiWireProtocol,
   options: DiscoverKimiModelMetadataOptions = {},
 ): Promise<KimiOAuthExtras> {
   if (!accessToken) return {};
+  const modelsUrl = getModelsUrl(protocol);
+  if (!isOfficialKimiModelsUrl(modelsUrl)) return {};
   const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
   const controller = new AbortController();
-  const timeout = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  const timeout =
+    timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs).unref() : undefined;
   try {
-    const response = await fetch(getModelsUrl(protocol), {
+    const response = await fetch(modelsUrl, {
       signal: controller.signal,
       headers: {
         ...getKimiProviderHeaders(),
@@ -276,16 +237,10 @@ export async function discoverKimiModelMetadata(
     if (!response.ok) return {};
     const json = (await response.json()) as { data?: unknown };
     const list = Array.isArray(json.data) ? (json.data as KimiServerModel[]) : [];
-    const supportedIds = new Set([
-      KIMI_CODING_MODEL_ID,
-      KIMI_CODING_HIGHSPEED_MODEL_ID,
-      KIMI_K3_MODEL_ID,
-    ]);
     const modelCatalog: Record<string, KimiModelMetadata> = {};
     for (const model of list) {
-      if (typeof model.id !== "string" || !supportedIds.has(model.id)) continue;
       const metadata = parseKimiModelMetadata(model);
-      if (metadata) modelCatalog[model.id] = metadata;
+      if (metadata) modelCatalog[metadata.wireModelId!] = metadata;
     }
     const preferred = modelCatalog[KIMI_CODING_MODEL_ID];
     if (!preferred) {
@@ -307,37 +262,45 @@ export function getKimiModelMetadata(extras: KimiOAuthExtras, modelId: string): 
   return modelId === KIMI_CODING_MODEL_ID ? extras : {};
 }
 
-// pi-ai's thinking-level selector only offers xhigh/max when the model sets
-// an explicit thinkingLevelMap entry, and hides levels mapped to null. Derive
-// the map from the configured reasoningMap, restricted to the efforts the
-// server advertised for this model, so the selector exposes exactly the levels
-// the account can use (K3 advertises [low, high, max] → minimal..max).
-// Returns undefined when the server advertised no effort control, preserving
-// pi's default level set (off..high) for those models.
+const KIMI_DISCOVERY_KEYS = [
+  "wireModelId",
+  "modelDisplay",
+  "contextLength",
+  "supportsReasoning",
+  "supportsImageIn",
+  "supportsVideoIn",
+  "supportsThinkingType",
+  "protocol",
+  "supportEfforts",
+  "defaultEffort",
+  "modelCatalog",
+] as const;
+
+// Credentials always carry access/refresh/expires, so discovery presence must
+// be checked on the metadata fields themselves. Empty means either a legacy
+// pre-discovery credential or a failed discovery during login/refresh.
+export function hasKimiModelMetadata(extras: KimiOAuthExtras): boolean {
+  return KIMI_DISCOVERY_KEYS.some((key) => extras[key] !== undefined);
+}
+
 export function buildKimiThinkingLevelMap(
   reasoningMap: ModelReasoningMap,
   extras: Pick<KimiModelMetadata, "supportEfforts" | "supportsThinkingType">,
 ): ThinkingLevelMap | undefined {
-  if (!extras.supportEfforts || extras.supportEfforts.length === 0) return undefined;
-  const map: ThinkingLevelMap = {};
-  // Thinking-only models cannot disable reasoning; everything else keeps off.
-  map.off = extras.supportsThinkingType === "only" ? null : "off";
+  if (!extras.supportEfforts?.length) return undefined;
+  const map = {
+    off: extras.supportsThinkingType === "only" ? null : "off",
+  } as ThinkingLevelMap & Record<string, string | null>;
   for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
     const entry = reasoningMap[level];
-    const effort = entry?.enabled ? entry.effort : null;
     map[level] =
-      effort !== null && effort !== undefined && extras.supportEfforts.includes(effort)
-        ? effort
+      entry?.enabled && entry.effort && extras.supportEfforts.includes(entry.effort)
+        ? entry.effort
         : null;
   }
   return map;
 }
 
-// Merges server-discovered extras onto a model. Rebuild-safe: fields derived
-// from extras are DELETED when the new extras omit them, because modifyModels
-// re-applies this onto previously modified models. Always pass reasoningMap
-// (all runtime call sites do) — the 2-arg form exists only for pre-existing
-// tests and skips thinkingLevelMap maintenance entirely, including clearing.
 export function applyKimiOAuthExtrasToModel(
   model: Model<Api>,
   extras: KimiModelMetadata,
@@ -355,7 +318,7 @@ export function applyKimiOAuthExtrasToModel(
       model.id === KIMI_K3_MODEL_ID && /^k3$/i.test(extras.modelDisplay)
         ? "Kimi K3"
         : extras.modelDisplay;
-    next.cost = resolveModelCost(extras.modelDisplay);
+    next.cost = resolveModelCost(model.id, extras.modelDisplay);
   }
   if (typeof extras.contextLength === "number" && extras.contextLength > 0) {
     next.contextWindow = extras.contextLength;
@@ -375,10 +338,6 @@ export function applyKimiOAuthExtrasToModel(
     (next as unknown as { input: string[] }).input = input;
   }
   if (extras.protocol) next.wireProtocol = extras.protocol;
-  // Clear on omission: modifyModels re-applies extras onto previously
-  // modified models, so a catalog refresh that drops effort control must not
-  // retain the stale map/efforts (selector would keep offering — and the
-  // payload keep sending — a no-longer-advertised effort like max).
   if (extras.supportEfforts) next.supportEfforts = [...extras.supportEfforts];
   else delete next.supportEfforts;
   if (extras.defaultEffort) next.defaultEffort = extras.defaultEffort;
