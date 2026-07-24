@@ -3,19 +3,27 @@
  * bake gate: kimi-coding provider must register K3 at full entitlement.
  *
  * Catches the silent-degradation failure mode where K3 "works" but is capped:
- *   - extension ≤0.6.6 on pi ≥0.80.9: credential read breaks → /v1/models
- *     discovery never lands → K3 falls back to the 262144 config default
+ *   - catalog discovery never lands (credential-read break on pi ≥0.80.9,
+ *     network, or auth) → K3 falls back to the 262144 config default instead
+ *     of the server-catalog context window
  *   - missing thinkingLevelMap: pi's selector gate hides xhigh/max → "max"
- *     clamps to "high" even though the server advertises effort "max"
+ *     clamps to "high" even though the catalog advertises effort "max"
  *
- * Both were observed live (2026-07-17, Allegro/LEVEL_ADVANCED account):
- * k3 registered at 262144 ctx and thinking capped at high while model calls
- * still succeeded — nothing else in the bake pipeline noticed.
+ * Both were observed live (2026-07-17): k3 registered at 262144 ctx and
+ * thinking capped at high while model calls still succeeded — nothing else in
+ * the bake pipeline noticed.
+ *
+ * Entitlement is CATALOG-DRIVEN as of extension 0.6.8 (upstream removed the
+ * membership-tier system): K3's context window and efforts come from the live
+ * /v1/models catalog for the logged-in account, not from a membership rank.
+ * (Pre-0.6.8 a Moderato membership clamped K3 to 262144 by design; that clamp
+ * is gone — the tripwire now is purely whether the catalog round-trip landed
+ * and the account's catalog advertises K3 at full context.)
  *
  * Mechanism: spawn `ronin --mode rpc` against the LIVE agent dir (real kimi
  * OAuth creds), then assert via JSONL RPC:
  *   1. set_model kimi-coding/k3 succeeds            (model registered)
- *   2. get_state: model.contextWindow === EXPECT_CTX (discovery round-trip landed)
+ *   2. get_state: model.contextWindow === EXPECT_CTX (catalog round-trip landed)
  *   3. get_state: model.thinkingLevelMap.max === "max" (selector gate satisfied)
  *   4. set_thinking_level max → get_state.thinkingLevel === "max" (not clamped)
  *
@@ -27,9 +35,10 @@
  *
  * Exit 0 = PASS, 1 = FAIL. Prints one line per assertion plus PASS/FAIL.
  *
- * NOTE: requires network + a valid kimi-coding OAuth login whose plan includes
- * K3 at full context (Allegretto+; Moderato clamps to 262144 by design and
- * FAILS this gate — that is the intended entitlement tripwire).
+ * NOTE: requires network + a valid kimi-coding OAuth login whose server catalog
+ * advertises K3 at full context (EXPECT_CTX). If the catalog reports a smaller
+ * window for the account, set KIMI_EXPECT_K3_CTX to match or the gate FAILs
+ * (the intended entitlement tripwire).
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
